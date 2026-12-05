@@ -1,3 +1,5 @@
+from copy import copy
+
 from Src.Core.entity_model import entity_model
 from Src.Core.validator import validator, argument_exception
 from Src.Models.receipt_item_model import receipt_item_model
@@ -104,6 +106,15 @@ class receipt_model(entity_model):
                 self.__items.remove(row)
                 return
         raise argument_exception("component", "Такого ингредиента нет в технологической карте")
+
+    def without_nomenclature(self, nomenclature: nomenclature_model) -> 'receipt_model | None':
+        """Подготовить состав без указанной номенклатуры для обновления рецепта."""
+        items = [item for item in self.__items if item.nomenclature != nomenclature]
+        if len(items) == len(self.__items):
+            return None
+        result = copy(self)
+        result.__items = items
+        return result
 
     """
     Рекурсивно проверить, входит ли карта receipt в состав этой карты на любом уровне
