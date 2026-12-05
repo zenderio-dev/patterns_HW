@@ -1,6 +1,6 @@
 import pytest
 
-from main import api
+from main import api, log_observer
 from Src.Logics.settings_manager import settings_manager
 from Src.Logics.storage_manager import storage_manager
 
@@ -63,6 +63,78 @@ def test_conflict_entity_api_referenced_record(client, entity):
     assert client.get(url).json() == before
     assert client.patch(url, json={"name": "Новое имя"}).status_code == 200
     assert client.get(url).json()["name"] == "Новое имя"
+
+
+def test_success_entity_api_delete_cleans_receipts(client, monkeypatch, tmp_path):
+    """
+    <summary>
+    Удаление сахара очищает обе карты, обновляет вес вложенного рецепта
+    и записывает очистку в журнал. Номенклатура пропадает из справочника.
+    </summary>
+    """
+    # Подготовка
+    log_path = tmp_path / "application.log"
+    monkeypatch.setattr(log_observer, "_path", log_path)
+    products = client.get("/api/entities/nomenclature").json()
+    code = next(item["code"] for item in products if item["name"] == "Сахар")
+    receipts_url = "/api/entities/receipt"
+    receipts = {item["name"]: item["code"] for item in client.get(receipts_url).json()}
+    dough_url = f"{receipts_url}/{receipts['Творожное тесто']}"
+    syrniki_url = f"{receipts_url}/{receipts['Сырники']}"
+    range_code = client.get("/api/entities/range").json()[0]["code"]
+    extra = client.post(receipts_url, json={
+        "name": "Сироп", "portions": 1, "cooking_time": 5, "steps": [],
+        "items": [{"model_type": "receipt_item_model", "nomenclature": {"unique_code": code},
+                   "range": {"unique_code": range_code}, "quantity": 10}],
+    })
+    assert extra.status_code == 201
+    extra_url = f"{receipts_url}/{extra.json()['unique_code']}"
+    before = client.get(dough_url).json()
+    before_syrniki = client.get(syrniki_url).json()
+    assert any((item.get("nomenclature") or {}).get("unique_code") == code for item in before["items"])
+
+    # Действие
+    deleted = client.delete(f"/api/entities/nomenclature/{code}")
+
+    # Проверки
+    assert deleted.status_code == 204
+    assert client.get(f"/api/entities/nomenclature/{code}").status_code == 404
+    after = client.get(dough_url).json()
+    assert after["items"] == [item for item in before["items"]
+                              if (item.get("nomenclature") or {}).get("unique_code") != code]
+    assert client.get(extra_url).json()["items"] == []
+    after_syrniki = client.get(syrniki_url).json()
+    assert after_syrniki["brutto"] == before_syrniki["brutto"] - 40
+    assert after_syrniki["netto"] == before_syrniki["netto"] - 40
+    cleanup = [line for line in log_path.read_text(encoding="utf-8").splitlines()
+               if "\treceipt\tINFO\t" in line]
+    assert len(cleanup) == 2
+    assert all(code in line for line in cleanup)
+
+
+def test_conflict_entity_api_delete_keeps_receipt_with_stock_movement(client, monkeypatch, tmp_path):
+    """
+    <summary>
+    Запретить удаление муки со складскими движениями и сохранить состав рецепта.
+    </summary>
+    """
+    # Подготовка
+    log_path = tmp_path / "application.log"
+    monkeypatch.setattr(log_observer, "_path", log_path)
+    products = client.get("/api/entities/nomenclature").json()
+    code = next(item["code"] for item in products if item["name"] == "Пшеничная мука")
+    receipts = client.get("/api/entities/receipt").json()
+    dough = next(item["code"] for item in receipts if item["name"] == "Творожное тесто")
+    recipe_url = f"/api/entities/receipt/{dough}"
+    before = client.get(recipe_url).json()
+
+    # Действие
+    deleted = client.delete(f"/api/entities/nomenclature/{code}")
+
+    # Проверки
+    assert deleted.status_code == 409
+    assert client.get(recipe_url).json() == before
+    assert "\treceipt\tINFO\t" not in log_path.read_text(encoding="utf-8")
 
 
 """
