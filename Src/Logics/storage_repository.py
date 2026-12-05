@@ -41,13 +41,23 @@ class storage_repository:
         code = source.unique_code
         return self.__roots.get(code) is source and self.__counts[code] == 0
 
-    def delete(self, source: abstract_model) -> None:
-        """Удалить свободный объект и пересчитать ссылки."""
-        if not self.can_delete(source):
-            raise conflict_exception(f"Невозможно удалить запись: {source.unique_code}")
+    def delete(self, source: abstract_model, replacements=()) -> None:
+        """Применить изменения и удалить объект, если ссылок на него больше нет."""
+        validator.validate(source, abstract_model)
+        code = source.unique_code
+        if self.__roots.get(code) is not source or (not replacements and not self.can_delete(source)):
+            raise conflict_exception(f"Невозможно удалить запись: {code}")
         roots = self.__roots.copy()
-        del roots[source.unique_code]
-        self.__rebuild(roots)
+        del roots[code]
+        previous = [(item, copy(item)) for item, _ in replacements]
+        try:
+            for item, replacement in replacements:
+                item.replace_state(replacement)
+            self.__rebuild(roots, deleted_code=code)
+        except Exception:
+            for item, state in previous:
+                item.replace_state(state)
+            raise
 
     def replace(self, source: abstract_model, replacement: abstract_model) -> None:
         """Обновить объект с сохранением его идентичности и пересчитать ссылки."""
@@ -69,13 +79,15 @@ class storage_repository:
             source.replace_state(previous)
             raise
 
-    def __rebuild(self, roots: dict) -> None:
+    def __rebuild(self, roots: dict, deleted_code: str | None = None) -> None:
         """Пересчитать индекс целиком, считая каждую связь один раз."""
         data = {}
         counts = {}
         active = set()
         for item in roots.values():
             self.__visit(item, data, counts, active)
+        if deleted_code in data:
+            raise conflict_exception(f"Невозможно удалить запись: {deleted_code}")
         self.__roots, self.__data, self.__counts = roots, data, counts
 
     def __visit(self, item: abstract_model, data: dict, counts: dict, active: set) -> None:

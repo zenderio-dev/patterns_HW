@@ -2,10 +2,11 @@ from threading import RLock
 from uuid import uuid4
 from Src.Core.abstract_model import abstract_model
 from Src.Core.common import common
-from Src.Core.event_publisher import log_operation
+from Src.Core.event_publisher import events, log_operation
 from Src.Core.validator import validator, argument_exception, operation_exception
 from Src.Dtos.filter_dto import filter_dto
 from Src.Logics.filter_prototype import filter_prototype
+from Src.Logics.receipt_cleanup_observer import receipt_cleanup_observer
 from Src.Logics.deserializer import deserializer
 from Src.Logics.storage_manager import storage_manager
 from Src.Models.group_model import group_model
@@ -31,6 +32,12 @@ class entity_service:
     """Подключить хранилище справочников."""
     def __init__(self, storage: storage_manager):
         self.__storage = storage
+        self.__delete_observers = []
+        self.subscribe_to_delete(receipt_cleanup_observer(storage))
+
+    def subscribe_to_delete(self, observer) -> None:
+        """Подписать обработчик, который готовит изменения перед удалением."""
+        self.__delete_observers.append(observer)
 
     def filter(self, key: str, condition: filter_dto) -> tuple:
         """Отобрать модели справочника через общий прототип."""
@@ -64,13 +71,19 @@ class entity_service:
             self.__storage.repository.replace(current, model)
             return current
 
-    """Удалить сущность, если на неё нет ссылок."""
+    """Удалить сущность и применить изменения, подготовленные подписчиками."""
     @log_operation("crud", "Удаление сущности")
     def delete(self, key: str, unique_code: str) -> None:
         with self.__lock:
             model = self.__storage.find(key, unique_code)
-            self.__storage.repository.delete(model)
+            replacements = []
+            for observer in self.__delete_observers:
+                replacements.extend(observer(model))
+            self.__storage.repository.delete(model, replacements)
             self.__storage.get(key).remove(model)
+            for receipt, _ in replacements:
+                events.publish("receipt", "INFO", f"Из рецепта «{receipt.name}» ({receipt.unique_code}) "
+                               f"удалена номенклатура «{model.name}» ({model.unique_code})")
 
     """Собрать модель через общий десериализатор и разрешить ссылки по коду."""
     def __build_model(self, key: str, source: dict, code: str) -> abstract_model:
